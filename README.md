@@ -97,7 +97,7 @@ Run a shell command through the built-in marker helper:
 curl -sk \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"input":"pwd\necho hi\n","timeout":5}' \
+  -d '{"input":"pwd\necho hi\n","timeout":5,"on_timeout":"leave_running"}' \
   "$BASE_URL/sessions/$SESSION_ID/run"
 ```
 
@@ -105,6 +105,34 @@ curl -sk \
 interactive programs. It uses an explicit shell helper plus begin/end markers,
 so it is much more reliable for shell commands that pause or emit bursty
 output. REPLs and TUIs should use `attach`.
+
+`run` also accepts `on_timeout` with one of:
+
+- `leave_running` (default)
+- `interrupt`
+- `terminate`
+
+Timeout failures now return structured JSON such as:
+
+```json
+{
+  "error": "timed out waiting for marker completion",
+  "code": "RUN_TIMEOUT",
+  "on_timeout": "interrupt",
+  "timeout_action": "interrupted",
+  "session": {
+    "session_id": "...",
+    "cursor": 1234,
+    "alive": true,
+    "closed": false,
+    "exit_code": null,
+    "session_busy": true
+  }
+}
+```
+
+Other machine-readable error codes now include `SESSION_NOT_FOUND`,
+`INVALID_SIGNAL`, and `TMUX_UNAVAILABLE`.
 
 Attach a bidirectional WebSocket stream from the current cursor:
 

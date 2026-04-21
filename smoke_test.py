@@ -62,9 +62,13 @@ class Client:
             method=method,
             headers=self.headers,
         )
-        with urllib.request.urlopen(req, context=self.context, timeout=15) as resp:
-            data = json.loads(resp.read().decode())
-            return {"status": resp.status, "body": data}
+        try:
+            with urllib.request.urlopen(req, context=self.context, timeout=15) as resp:
+                data = json.loads(resp.read().decode())
+                return {"status": resp.status, "body": data}
+        except urllib.error.HTTPError as exc:
+            data = json.loads(exc.read().decode())
+            return {"status": exc.code, "body": data}
 
     def read_stream(self, path: str) -> str:
         req = urllib.request.Request(
@@ -251,6 +255,10 @@ def main() -> int:
         _assert(capabilities["preferred_modes"]["shell_commands"] == "run", "capabilities shell mode mismatch")
         _assert(capabilities["features"]["backend"] == "tmux", "capabilities backend mismatch")
         _assert(capabilities["features"]["websocket_attach"] is True, "capabilities missing websocket attach")
+        _assert(
+            capabilities["run_contract"]["request"]["on_timeout"] == ["leave_running", "interrupt", "terminate"],
+            "capabilities missing run timeout policy contract",
+        )
         print("[ok] capabilities endpoint is self-describing")
 
         created = client.request(
@@ -333,6 +341,36 @@ def main() -> int:
         _assert(seen_prompt, "websocket attach did not report prompt state")
         print("[ok] websocket attach returned output and prompt state")
 
+        timed_out = client.request(
+            "POST",
+            f"/sessions/{session_id}/run",
+            {"input": "sleep 5\n", "timeout": 0.2, "on_timeout": "interrupt"},
+        )
+        _assert(timed_out["status"] == 408, "timed-out run did not return 408")
+        timeout_body = timed_out["body"]
+        _assert(timeout_body["code"] == "RUN_TIMEOUT", "timed-out run missing RUN_TIMEOUT code")
+        _assert(timeout_body["on_timeout"] == "interrupt", "timed-out run did not echo timeout policy")
+        _assert(timeout_body["timeout_action"] == "interrupted", "timed-out run did not interrupt session")
+        _assert(timeout_body["session"]["session_id"] == session_id, "timed-out run missing session state")
+        _assert("cursor" in timeout_body["session"], "timed-out run missing current cursor")
+        _assert("session_busy" in timeout_body["session"], "timed-out run missing busy state")
+        print("[ok] timed-out run returns structured timeout state")
+
+        recovered = client.request(
+            "POST",
+            f"/sessions/{session_id}/run",
+            {"input": "echo recovered\n", "timeout": 5},
+        )
+        _assert(recovered["status"] == 200, "session did not recover after interrupted timeout")
+        _assert("recovered" in recovered["body"]["output"], "recovery run missing expected output")
+        print("[ok] interrupted timeout leaves session usable")
+
+        invalid_signal = client.request("POST", f"/sessions/{session_id}/signal", {"signal": "NOPE"})
+        _assert(invalid_signal["status"] == 400, "invalid signal did not return 400")
+        _assert(invalid_signal["body"]["code"] == "INVALID_SIGNAL", "invalid signal missing INVALID_SIGNAL code")
+        _assert(invalid_signal["body"]["session"]["session_id"] == session_id, "invalid signal missing session state")
+        print("[ok] invalid signal returns machine-readable error")
+
         client.request("POST", f"/sessions/{session_id}/write", {"input": "sleep 5\necho after\n"})
         time.sleep(0.3)
         signaled = client.request("POST", f"/sessions/{session_id}/signal", {"signal": "INT"})
@@ -353,6 +391,11 @@ def main() -> int:
             "deleted session still appears in session list",
         )
         print("[ok] deleted session no longer appears in GET /sessions")
+
+        missing = client.request("GET", f"/sessions/{session['session_id']}")
+        _assert(missing["status"] == 404, "missing session lookup did not return 404")
+        _assert(missing["body"]["code"] == "SESSION_NOT_FOUND", "missing session lookup missing SESSION_NOT_FOUND code")
+        print("[ok] missing sessions return machine-readable not-found errors")
         print("smoke test passed")
         return 0
     except FileNotFoundError as exc:

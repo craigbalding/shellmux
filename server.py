@@ -129,6 +129,7 @@ PROMPT_RE = re.compile(r"(?m)(?:^|\r?\n)[^\r\n]*[#$>](?: |$)")
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 WS_POLL_INTERVAL = 0.1
 WS_MAX_MESSAGE = 1024 * 1024
+RUN_TIMEOUT_POLICIES = {"leave_running", "interrupt", "terminate"}
 
 
 def _now() -> float:
@@ -933,7 +934,12 @@ class Handler(BaseHTTPRequestHandler):
                 "mode": "marker",
                 "intended_for": "ordinary shell command execution",
                 "not_for": ["repls", "tuis", "full-screen interactive programs"],
-                "request": {"input": "string", "timeout": "number", "cursor": "number"},
+                "request": {
+                    "input": "string",
+                    "timeout": "number",
+                    "cursor": "number",
+                    "on_timeout": ["leave_running", "interrupt", "terminate"],
+                },
                 "response_fields": ["ok", "output", "cursor", "truncated", "eof", "exit_code", "reason", "marker"],
             },
             "attach_contract": {
@@ -955,6 +961,33 @@ class Handler(BaseHTTPRequestHandler):
                 },
             },
         }
+
+    @staticmethod
+    def _session_error_state(info: dict[str, object]) -> dict[str, object]:
+        prompt_ready = bool(info.get("prompt_detected")) and info.get("prompt_matches_baseline") in (True, None)
+        return {
+            "session_id": info.get("session_id"),
+            "cursor": info.get("cursor"),
+            "alive": info.get("alive"),
+            "closed": info.get("closed"),
+            "exit_code": info.get("exit_code"),
+            "session_busy": bool(info.get("alive")) and not (bool(info.get("quiescent")) and prompt_ready),
+        }
+
+    def _json_error(
+        self,
+        status: int,
+        *,
+        error: str,
+        code: str,
+        session: dict[str, object] | None = None,
+        **extra: object,
+    ) -> None:
+        body: dict[str, object] = {"error": error, "code": code}
+        if session is not None:
+            body["session"] = session
+        body.update(extra)
+        self._json(status, body)
 
     def _json(self, status: int, obj: dict[str, object]) -> None:
         body = json.dumps(obj).encode()
@@ -982,29 +1015,29 @@ class Handler(BaseHTTPRequestHandler):
         if self._auth():
             return True
         self._log(f"{client} 401 {self.path}")
-        self._json(401, {"error": "unauthorized"})
+        self._json_error(401, error="unauthorized", code="UNAUTHORIZED")
         return False
 
     def _resolve_session(self, session_id: str) -> TmuxSession | None:
         try:
             return self.manager.get(session_id)
         except SessionNotFound:
-            self._json(404, {"error": "session not found"})
+            self._json_error(404, error="session not found", code="SESSION_NOT_FOUND", session={"session_id": session_id})
             return None
 
     def _websocket_upgrade_request(self) -> tuple[bool, str | None]:
         if self.headers.get("Upgrade", "").lower() != "websocket":
-            self._json(400, {"error": "missing websocket upgrade"})
+            self._json_error(400, error="missing websocket upgrade", code="BAD_REQUEST")
             return False, None
         if "upgrade" not in self.headers.get("Connection", "").lower():
-            self._json(400, {"error": "missing websocket connection upgrade"})
+            self._json_error(400, error="missing websocket connection upgrade", code="BAD_REQUEST")
             return False, None
         if self.headers.get("Sec-WebSocket-Version") != "13":
-            self._json(400, {"error": "unsupported websocket version"})
+            self._json_error(400, error="unsupported websocket version", code="BAD_REQUEST")
             return False, None
         key = self.headers.get("Sec-WebSocket-Key")
         if not key:
-            self._json(400, {"error": "missing websocket key"})
+            self._json_error(400, error="missing websocket key", code="BAD_REQUEST")
             return False, None
         return True, key
 
@@ -1044,7 +1077,7 @@ class Handler(BaseHTTPRequestHandler):
                 quiesce_ms = int(query.get("quiesce_ms", [str(DEFAULT_QUIESCE_MS)])[0])
                 max_bytes = int(query.get("max_bytes", [str(DEFAULT_MAX_READ)])[0])
             except (TypeError, ValueError):
-                self._json(400, {"error": "cursor, timeout, quiesce_ms, and max_bytes must be numeric"})
+                self._json_error(400, error="cursor, timeout, quiesce_ms, and max_bytes must be numeric", code="BAD_REQUEST")
                 return
             self._log(f"{client} GET /sessions/{parts[1]}/stream cursor={cursor} timeout={timeout}")
             self._stream_session(session, cursor=max(cursor, 0), timeout=max(timeout, 0.0), quiesce_ms=max(quiesce_ms, 0), max_bytes=max(1, max_bytes))
@@ -1060,7 +1093,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 cursor = int(query.get("cursor", [str(session.info()["cursor"])])[0])
             except (TypeError, ValueError):
-                self._json(400, {"error": "cursor must be numeric"})
+                self._json_error(400, error="cursor must be numeric", code="BAD_REQUEST")
                 return
             self._log(f"{client} GET /sessions/{parts[1]}/attach cursor={cursor}")
             self._attach_websocket(session, cursor=max(cursor, 0), key=key)
@@ -1075,7 +1108,7 @@ class Handler(BaseHTTPRequestHandler):
             data = self._read_json_body()
         except json.JSONDecodeError:
             self._log(f"{client} 400 {self.path} invalid-json")
-            self._json(400, {"error": "invalid json"})
+            self._json_error(400, error="invalid json", code="BAD_REQUEST")
             return
 
         parts = self._path_parts()
@@ -1087,16 +1120,16 @@ class Handler(BaseHTTPRequestHandler):
                 rows = int(data.get("rows", DEFAULT_ROWS))
                 cols = int(data.get("cols", DEFAULT_COLS))
             except (TypeError, ValueError):
-                self._json(400, {"error": "rows and cols must be integers"})
+                self._json_error(400, error="rows and cols must be integers", code="BAD_REQUEST")
                 return
             if cwd is not None and not isinstance(cwd, str):
-                self._json(400, {"error": "cwd must be a string"})
+                self._json_error(400, error="cwd must be a string", code="BAD_REQUEST")
                 return
             if env is not None and not isinstance(env, dict):
-                self._json(400, {"error": "env must be an object"})
+                self._json_error(400, error="env must be an object", code="BAD_REQUEST")
                 return
             if not isinstance(shell, str) or not shell:
-                self._json(400, {"error": "shell must be a non-empty string"})
+                self._json_error(400, error="shell must be a non-empty string", code="BAD_REQUEST")
                 return
             try:
                 session = self.manager.create(
@@ -1107,11 +1140,11 @@ class Handler(BaseHTTPRequestHandler):
                     shell=shell,
                 )
             except FileNotFoundError as exc:
-                self._json(400, {"error": f"invalid cwd or shell: {exc}"})
+                self._json_error(400, error=f"invalid cwd or shell: {exc}", code="BAD_REQUEST")
                 return
             except OSError as exc:
                 self._log(f"{client} 503 /sessions tmux-unavailable errno={exc.errno} error={exc}")
-                self._json(503, {"error": f"tmux unavailable: {exc}"})
+                self._json_error(503, error=f"tmux unavailable: {exc}", code="TMUX_UNAVAILABLE")
                 return
             info = session.info()
             self._log(
@@ -1121,7 +1154,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if len(parts) != 3 or parts[0] != "sessions":
-            self._json(404, {"error": "not found"})
+            self._json_error(404, error="not found", code="NOT_FOUND")
             return
 
         session = self._resolve_session(parts[1])
@@ -1132,13 +1165,13 @@ class Handler(BaseHTTPRequestHandler):
         if action == "write":
             text = data.get("input")
             if not isinstance(text, str):
-                self._json(400, {"error": "input must be a string"})
+                self._json_error(400, error="input must be a string", code="BAD_REQUEST")
                 return
             self._log(f"{client} POST /sessions/{parts[1]}/write input:\n{self._indent(text)}")
             try:
                 count = session.write(text)
             except OSError as exc:
-                self._json(409, {"error": f"session not writable: {exc}"})
+                self._json_error(409, error=f"session not writable: {exc}", code="SESSION_NOT_WRITABLE", session=self._session_error_state(session.info()))
                 return
             self._log(f"{client} POST /sessions/{parts[1]}/write bytes={count}")
             self._json(200, {"ok": True, "bytes_written": count})
@@ -1150,7 +1183,7 @@ class Handler(BaseHTTPRequestHandler):
                 timeout = float(data.get("timeout", DEFAULT_READ_TIMEOUT))
                 max_bytes = int(data.get("max_bytes", DEFAULT_MAX_READ))
             except (TypeError, ValueError):
-                self._json(400, {"error": "cursor, timeout, and max_bytes must be numeric"})
+                self._json_error(400, error="cursor, timeout, and max_bytes must be numeric", code="BAD_REQUEST")
                 return
             result = session.read(
                 cursor=max(cursor, 0),
@@ -1172,14 +1205,20 @@ class Handler(BaseHTTPRequestHandler):
         if action == "run":
             text = data.get("input")
             if not isinstance(text, str):
-                self._json(400, {"error": "input must be a string"})
+                self._json_error(400, error="input must be a string", code="BAD_REQUEST")
                 return
             try:
                 timeout = float(data.get("timeout", DEFAULT_RUN_TIMEOUT))
-                quiesce_ms = int(data.get("quiesce_ms", DEFAULT_QUIESCE_MS))
-                max_bytes = int(data.get("max_bytes", DEFAULT_MAX_READ))
             except (TypeError, ValueError):
-                self._json(400, {"error": "timeout, quiesce_ms, and max_bytes must be numeric"})
+                self._json_error(400, error="timeout must be numeric", code="BAD_REQUEST")
+                return
+            on_timeout = data.get("on_timeout", "leave_running")
+            if not isinstance(on_timeout, str) or on_timeout not in RUN_TIMEOUT_POLICIES:
+                self._json_error(
+                    400,
+                    error="on_timeout must be one of leave_running, interrupt, or terminate",
+                    code="BAD_REQUEST",
+                )
                 return
             raw_cursor = data.get("cursor")
             if raw_cursor is None:
@@ -1188,14 +1227,12 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     cursor = int(raw_cursor)
                 except (TypeError, ValueError):
-                    self._json(400, {"error": "cursor must be numeric"})
+                    self._json_error(400, error="cursor must be numeric", code="BAD_REQUEST")
                     return
-            prompt_regex = data.get("prompt_regex")
-            if prompt_regex is not None and not isinstance(prompt_regex, str):
-                self._json(400, {"error": "prompt_regex must be a string"})
-                return
             started_at = _now()
-            self._log(f"{client} POST /sessions/{parts[1]}/run input:\n{self._indent(text)}")
+            self._log(
+                f"{client} POST /sessions/{parts[1]}/run on_timeout={on_timeout} input:\n{self._indent(text)}"
+            )
             try:
                 result = session.run_with_markers(
                     cursor=max(cursor, 0),
@@ -1203,22 +1240,56 @@ class Handler(BaseHTTPRequestHandler):
                     timeout=max(timeout, 0.0),
                 )
             except TimeoutError as exc:
+                timeout_signal = None
+                timeout_action = "leave_running"
+                if on_timeout == "interrupt":
+                    timeout_signal = signal.SIGINT
+                    timeout_action = "interrupted"
+                elif on_timeout == "terminate":
+                    timeout_signal = signal.SIGTERM
+                    timeout_action = "terminated"
+                if timeout_signal is not None:
+                    try:
+                        session.send_signal(timeout_signal)
+                    except (ProcessLookupError, OSError):
+                        timeout_action = f"{timeout_action}_failed"
+                info = session.info()
                 self._log(
-                    f"{client} POST /sessions/{parts[1]}/run timeout dur={self._duration_ms(started_at)}ms"
+                    f"{client} POST /sessions/{parts[1]}/run timeout action={timeout_action} "
+                    f"dur={self._duration_ms(started_at)}ms"
                 )
-                self._json(408, {"error": str(exc)})
+                self._json_error(
+                    408,
+                    error=str(exc),
+                    code="RUN_TIMEOUT",
+                    session=self._session_error_state(info),
+                    on_timeout=on_timeout,
+                    timeout_action=timeout_action,
+                )
                 return
             except RuntimeError as exc:
+                info = session.info()
                 self._log(
                     f"{client} POST /sessions/{parts[1]}/run error={exc!r} dur={self._duration_ms(started_at)}ms"
                 )
-                self._json(409, {"error": str(exc)})
+                self._json_error(
+                    409,
+                    error=str(exc),
+                    code="RUN_FAILED",
+                    session=self._session_error_state(info),
+                )
                 return
             except OSError as exc:
+                info = session.info()
                 self._log(
                     f"{client} POST /sessions/{parts[1]}/run error={exc!r} dur={self._duration_ms(started_at)}ms"
                 )
-                self._json(409, {"error": f"session not writable: {exc}"})
+                self._json_error(
+                    409,
+                    error=f"session not writable: {exc}",
+                    code="SESSION_NOT_WRITABLE",
+                    session=self._session_error_state(info),
+                )
                 return
             self._log(
                 f"{client} POST /sessions/{parts[1]}/run marker={result.marker} rc={result.exit_code} "
@@ -1252,12 +1323,12 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 signum = None
             if not isinstance(signum, int):
-                self._json(400, {"error": "invalid signal"})
+                self._json_error(400, error="invalid signal", code="INVALID_SIGNAL", session=self._session_error_state(session.info()))
                 return
             try:
                 session.send_signal(signum)
             except ProcessLookupError:
-                self._json(409, {"error": "session process already exited"})
+                self._json_error(409, error="session process already exited", code="SESSION_NOT_RUNNING", session=self._session_error_state(session.info()))
                 return
             self._log(f"{client} POST /sessions/{parts[1]}/signal signum={signum}")
             self._json(200, {"ok": True})
@@ -1268,14 +1339,14 @@ class Handler(BaseHTTPRequestHandler):
                 rows = int(data.get("rows", DEFAULT_ROWS))
                 cols = int(data.get("cols", DEFAULT_COLS))
             except (TypeError, ValueError):
-                self._json(400, {"error": "rows and cols must be integers"})
+                self._json_error(400, error="rows and cols must be integers", code="BAD_REQUEST")
                 return
             session.resize(max(rows, 1), max(cols, 1))
             self._log(f"{client} POST /sessions/{parts[1]}/resize rows={rows} cols={cols}")
             self._json(200, {"ok": True})
             return
 
-        self._json(404, {"error": "not found"})
+        self._json_error(404, error="not found", code="NOT_FOUND")
 
     def do_DELETE(self) -> None:
         if not self._require_auth():
@@ -1286,12 +1357,12 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 self.manager.delete(parts[1], force=True)
             except SessionNotFound:
-                self._json(404, {"error": "session not found"})
+                self._json_error(404, error="session not found", code="SESSION_NOT_FOUND", session={"session_id": parts[1]})
                 return
             self._log(f"{client} DELETE /sessions/{parts[1]}")
             self._json(200, {"ok": True})
             return
-        self._json(404, {"error": "not found"})
+        self._json_error(404, error="not found", code="NOT_FOUND")
 
     def log_message(self, format: str, *args: object) -> None:
         return

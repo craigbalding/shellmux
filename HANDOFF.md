@@ -26,11 +26,13 @@ What changed:
   - tmux-backed interactive semantics
   - cursor-based buffered reads
   - explicit marker-based `run` helper for shell commands
+  - explicit `run` timeout policy (`leave_running`, `interrupt`, `terminate`)
   - bidirectional WebSocket attach from a cursor
   - SSE attach streaming from a cursor
   - richer runtime metadata for agent clients
   - idle cleanup via janitor thread
   - per-session resize and signal support
+  - machine-readable API error codes
 
 What was verified:
 - `python3 -m py_compile server.py` succeeded.
@@ -42,6 +44,8 @@ What was verified:
   - list sessions
   - inspect richer session metadata
   - use marker-based `run` for `pwd` / `echo hi`
+  - validate structured `RUN_TIMEOUT` responses with `on_timeout=interrupt`
+  - validate `INVALID_SIGNAL` and `SESSION_NOT_FOUND` error codes
   - resize session and confirm updated dimensions via `GET /sessions/{id}`
   - use `attach` for bidirectional WebSocket input/output from a cursor
   - use `stream` to attach from a cursor and receive output/state SSE events
@@ -55,12 +59,16 @@ What was verified:
   - token handling
   - tmux-backed session model
   - `GET /capabilities` autodiscovery
+  - `run` timeout policy and structured error payloads
   - `curl -k` examples for `read`, marker-based `run`, and `stream`
   - the WebSocket attach message model
 - `smoke_test.py` now verifies:
   - capabilities endpoint
   - metadata fields
   - marker-based `run`
+  - structured `RUN_TIMEOUT`
+  - `INVALID_SIGNAL`
+  - `SESSION_NOT_FOUND`
   - bidirectional WebSocket attach behavior
   - signal/delete lifecycle
 
@@ -71,6 +79,15 @@ What is still not verified here:
 Known behavior / design notes:
 - tmux-backed sessions will echo typed input; clients should treat `/read` as terminal stream output, not RPC-only command output.
 - `run` is now for ordinary shell command execution; REPLs and TUIs should prefer `attach`.
+- `run` timeout handling is explicit:
+  - `leave_running` returns `RUN_TIMEOUT` and leaves the foreground job alone
+  - `interrupt` sends `SIGINT` on timeout
+  - `terminate` sends `SIGTERM` on timeout
+- Error responses now include stable `code` values. The most important current ones are:
+  - `RUN_TIMEOUT`
+  - `SESSION_NOT_FOUND`
+  - `INVALID_SIGNAL`
+  - `TMUX_UNAVAILABLE`
 - Each API session maps to one tmux session/pane.
 - Input is delivered with tmux buffer paste semantics rather than direct PTY writes.
 - Default shell argv currently adds `--noprofile --norc` only for `bash`/`sh`.
@@ -80,9 +97,9 @@ Recommended next steps when back:
 1. Decide whether to keep the SSE `stream` endpoint now that WebSocket `attach` is the primary interactive path.
 2. Decide whether to expose more tmux-native metadata in `/capabilities` or session info.
 3. Add broader regression coverage if you want higher confidence around concurrent sessions, janitor cleanup, and tmux failure modes.
-4. Review error handling and timeout policy now that the backend substrate changed.
+4. Decide whether more endpoints should be migrated to stable error codes beyond the current high-value cases.
 
 Likely follow-up improvements:
-- Add stable machine-readable error codes instead of only free-form `error` strings.
-- Add a configurable `run` timeout policy (`leave_running` vs `interrupt`).
+- Add stable machine-readable error codes to the remaining generic `BAD_REQUEST` / `NOT_FOUND` paths if you want a fully uniform error contract.
+- Decide whether `run` should expose a stronger post-timeout recovery guarantee than the current best-effort signal delivery.
 - Consider whether SSE should remain once WebSocket attach is the default interactive path.
