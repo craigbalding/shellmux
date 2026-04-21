@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Small end-to-end smoke test for a running vpsexec server."""
+"""Small end-to-end smoke test for a running shellmux server."""
 
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--token-file",
-        default=str(Path.home() / ".vps-exec" / "token"),
+        default=str(Path.home() / ".shellmux" / "token"),
         help="Bearer token file. Default: %(default)s",
     )
     parser.add_argument(
@@ -251,7 +251,7 @@ def main() -> int:
     try:
         with urllib.request.urlopen(f"{args.base_url}/capabilities", context=client.context, timeout=10) as resp:
             capabilities = json.loads(resp.read().decode())
-        _assert(capabilities["service"] == "vpsexec", "capabilities service id mismatch")
+        _assert(capabilities["service"] == "shellmux", "capabilities service id mismatch")
         _assert(capabilities["preferred_modes"]["shell_commands"] == "run", "capabilities shell mode mismatch")
         _assert(capabilities["features"]["backend"] == "tmux", "capabilities backend mismatch")
         _assert(capabilities["features"]["websocket_attach"] is True, "capabilities missing websocket attach")

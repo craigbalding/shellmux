@@ -43,10 +43,10 @@ Endpoints:
          -> text/event-stream with output/state events
 
 Auth: Bearer token in Authorization header.
-Token + cert/key live in ~/.vps-exec/ (0600), auto-generated on first run.
+Token + cert/key live in ~/.shellmux/ (0600), auto-generated on first run.
 
 Run under tmux:
-  tmux new-session -d -s vps-exec 'python3 ~/vps-exec/shellmux.py 2>&1 | tee -a ~/.vps-exec/server.log'
+  tmux new-session -d -s shellmux 'python3 ~/shellmux/shellmux.py 2>&1 | tee -a ~/.shellmux/server.log'
 """
 from __future__ import annotations
 
@@ -107,13 +107,13 @@ def _tailscale_ip() -> str:
     raise RuntimeError("Cannot determine Tailscale IP (no 100.x.y.z found on any interface)")
 
 
-BIND_HOST = os.environ.get("VPS_EXEC_HOST") or _tailscale_ip()
-BIND_PORT = int(os.environ.get("VPS_EXEC_PORT", "18022"))
-SESSION_SHELL = os.environ.get("VPS_EXEC_SHELL", "/bin/bash")
-SESSION_IDLE_TIMEOUT = int(os.environ.get("VPS_EXEC_IDLE_TIMEOUT", "3600"))
-SESSION_MAX_BUFFER = int(os.environ.get("VPS_EXEC_MAX_BUFFER", str(1024 * 1024)))
-SESSION_SWEEP_INTERVAL = int(os.environ.get("VPS_EXEC_SWEEP_INTERVAL", "30"))
-_SECRETS_DIR = os.path.expanduser("~/.vps-exec")
+BIND_HOST = os.environ.get("SHELLMUX_HOST") or _tailscale_ip()
+BIND_PORT = int(os.environ.get("SHELLMUX_PORT", "18022"))
+SESSION_SHELL = os.environ.get("SHELLMUX_SHELL", "/bin/bash")
+SESSION_IDLE_TIMEOUT = int(os.environ.get("SHELLMUX_IDLE_TIMEOUT", "3600"))
+SESSION_MAX_BUFFER = int(os.environ.get("SHELLMUX_MAX_BUFFER", str(1024 * 1024)))
+SESSION_SWEEP_INTERVAL = int(os.environ.get("SHELLMUX_SWEEP_INTERVAL", "30"))
+_SECRETS_DIR = os.path.expanduser("~/.shellmux")
 TOKEN_PATH = os.path.join(_SECRETS_DIR, "token")
 CERT_PATH = os.path.join(_SECRETS_DIR, "cert.pem")
 KEY_PATH = os.path.join(_SECRETS_DIR, "key.pem")
@@ -224,11 +224,11 @@ def _decode_ws_frames(buffer: bytearray) -> list[WebSocketFrame]:
 
 def _bash_rcfile_contents() -> str:
     return """\
-PS1='[vpsexec]$ '
+PS1='[shellmux]$ '
 PROMPT_COMMAND=
 unset PROMPT_COMMAND
 bind 'set enable-bracketed-paste off' 2>/dev/null || true
-__vpsexec_run() {
+__shellmux_run() {
   local payload="$1"
   local marker="$2"
   local rc
@@ -314,9 +314,9 @@ class TmuxSession:
         self.username = getpass.getuser()
         self.hostname = socket.gethostname()
         self.term = os.environ.get("TERM", "xterm-256color")
-        self.tmux_session_name = f"vpsexec-{session_id[:12]}"
+        self.tmux_session_name = f"shellmux-{session_id[:12]}"
         transcript = tempfile.NamedTemporaryFile(
-            prefix=f"vpsexec-{session_id[:8]}-",
+            prefix=f"shellmux-{session_id[:8]}-",
             suffix=".log",
             delete=False,
         )
@@ -327,7 +327,7 @@ class TmuxSession:
             rcfile = tempfile.NamedTemporaryFile(
                 mode="w",
                 encoding="utf-8",
-                prefix="vpsexec-",
+                prefix="shellmux-",
                 suffix=".bashrc",
                 delete=False,
             )
@@ -662,7 +662,7 @@ class TmuxSession:
         payload = base64.b64encode(command.encode()).decode()
         begin_marker = f"__VPSEXEC_BEGIN_{marker}__"
         end_prefix = f"__VPSEXEC_END_{marker}__:"
-        invocation = f"__vpsexec_run '{payload}' '{marker}'\n"
+        invocation = f"__shellmux_run '{payload}' '{marker}'\n"
         self.write(invocation)
         deadline = _now() + max(timeout, 0.0)
         effective_cursor = max(cursor, 0)
@@ -713,7 +713,7 @@ class TmuxSession:
             if info is None:
                 raise OSError("session is not attached to a live tmux pane")
             try:
-                buffer_name = f"vpsexec-{self.session_id[:8]}-{secrets.token_hex(4)}"
+                buffer_name = f"shellmux-{self.session_id[:8]}-{secrets.token_hex(4)}"
                 self._tmux("set-buffer", "-b", buffer_name, "--", text)
                 self._tmux("paste-buffer", "-d", "-b", buffer_name, "-t", str(info["pane_id"]))
             except subprocess.CalledProcessError as exc:
@@ -858,7 +858,7 @@ def _ensure_secrets() -> str:
                 "3650",
                 "-nodes",
                 "-subj",
-                "/CN=vps-exec",
+                "/CN=shellmux",
             ],
             check=True,
             capture_output=True,
@@ -896,7 +896,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _capabilities(self) -> dict[str, object]:
         return {
-            "service": "vpsexec",
+            "service": "shellmux",
             "protocol_version": 1,
             "auth": {
                 "scheme": "bearer",
@@ -1603,7 +1603,7 @@ def main() -> None:
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(CERT_PATH, KEY_PATH)
     server.socket = ctx.wrap_socket(server.socket, server_side=True)
-    print(f"vps-exec listening on https://{BIND_HOST}:{BIND_PORT}")
+    print(f"shellmux listening on https://{BIND_HOST}:{BIND_PORT}")
     print(f"token at {TOKEN_PATH}")
     try:
         server.serve_forever()

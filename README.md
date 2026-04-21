@@ -1,6 +1,6 @@
 # shellmux
 
-`vpsexec` is a small HTTPS service that exposes isolated tmux-backed shell
+`shellmux` is a small HTTPS service that exposes isolated tmux-backed shell
 sessions over an authenticated JSON API.
 
 It is intended for agent/operator use on a trusted network path such as
@@ -12,19 +12,19 @@ below use `curl -k`.
 Start the server locally:
 
 ```bash
-VPS_EXEC_HOST=127.0.0.1 VPS_EXEC_PORT=18022 python3 shellmux.py
+SHELLMUX_HOST=127.0.0.1 SHELLMUX_PORT=18022 python3 shellmux.py
 ```
 
 The server prints the token location on startup. By default it lives at:
 
 ```bash
-~/.vps-exec/token
+~/.shellmux/token
 ```
 
 Read it with:
 
 ```bash
-TOKEN=$(cat ~/.vps-exec/token)
+TOKEN=$(cat ~/.shellmux/token)
 ```
 
 ## API
@@ -64,7 +64,7 @@ Create a session:
 
 ```bash
 BASE_URL=https://127.0.0.1:18022
-TOKEN=$(cat ~/.vps-exec/token)
+TOKEN=$(cat ~/.shellmux/token)
 
 SESSION_ID=$(
   curl -sk \
@@ -208,7 +208,7 @@ With the server already running, execute:
 python3 smoke_test.py --base-url https://127.0.0.1:18022 --cwd "$PWD"
 ```
 
-The script uses the bearer token from `~/.vps-exec/token`, disables TLS
+The script uses the bearer token from `~/.shellmux/token`, disables TLS
 verification by default, and verifies:
 
 - session creation
