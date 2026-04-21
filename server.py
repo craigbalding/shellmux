@@ -836,6 +836,78 @@ class Handler(BaseHTTPRequestHandler):
         sys.stderr.write(f"[{ts}] {msg}\n")
         sys.stderr.flush()
 
+    @staticmethod
+    def _indent(text: str, prefix: str = "    ") -> str:
+        if not text:
+            return f"{prefix}<empty>"
+        return "\n".join(prefix + line for line in text.rstrip("\n").split("\n"))
+
+    @staticmethod
+    def _duration_ms(started_at: float) -> int:
+        return int((_now() - started_at) * 1000)
+
+    def _capabilities(self) -> dict[str, object]:
+        return {
+            "service": "vpsexec",
+            "protocol_version": 1,
+            "auth": {
+                "scheme": "bearer",
+                "header": "Authorization: Bearer <token>",
+                "token_path": TOKEN_PATH,
+            },
+            "preferred_modes": {
+                "shell_commands": "run",
+                "interactive_programs": "attach",
+                "replay_or_polling": "read",
+            },
+            "features": {
+                "pty_sessions": True,
+                "marker_run": True,
+                "websocket_attach": True,
+                "sse_stream": True,
+                "buffered_reads": True,
+                "signals": True,
+                "resize": True,
+            },
+            "endpoints": {
+                "create_session": {"method": "POST", "path": "/sessions"},
+                "list_sessions": {"method": "GET", "path": "/sessions"},
+                "get_session": {"method": "GET", "path": "/sessions/{id}"},
+                "write": {"method": "POST", "path": "/sessions/{id}/write"},
+                "read": {"method": "POST", "path": "/sessions/{id}/read"},
+                "run": {"method": "POST", "path": "/sessions/{id}/run"},
+                "signal": {"method": "POST", "path": "/sessions/{id}/signal"},
+                "resize": {"method": "POST", "path": "/sessions/{id}/resize"},
+                "attach": {"method": "GET", "path": "/sessions/{id}/attach?cursor={cursor}"},
+                "stream": {"method": "GET", "path": "/sessions/{id}/stream?cursor={cursor}&timeout={timeout}&quiesce_ms={quiesce_ms}"},
+            },
+            "run_contract": {
+                "mode": "marker",
+                "intended_for": "ordinary shell command execution",
+                "not_for": ["repls", "tuis", "full-screen interactive programs"],
+                "request": {"input": "string", "timeout": "number", "cursor": "number"},
+                "response_fields": ["ok", "output", "cursor", "truncated", "eof", "exit_code", "reason", "marker"],
+            },
+            "attach_contract": {
+                "transport": "websocket",
+                "client_messages": {
+                    "input": {"type": "input", "input": "string"},
+                    "resize": {"type": "resize", "rows": "int", "cols": "int"},
+                    "signal": {"type": "signal", "signal": "string|int"},
+                    "ping": {"type": "ping"},
+                },
+                "server_messages": {
+                    "session": {"type": "session"},
+                    "ack": {"type": "ack"},
+                    "output": {"type": "output"},
+                    "state": {"type": "state"},
+                    "exit": {"type": "exit"},
+                    "error": {"type": "error"},
+                    "pong": {"type": "pong"},
+                },
+            },
+        }
+
     def _json(self, status: int, obj: dict[str, object]) -> None:
         body = json.dumps(obj).encode()
         try:
@@ -893,9 +965,12 @@ class Handler(BaseHTTPRequestHandler):
         self.connection.sendall(_encode_ws_frame(0x1, data))
 
     def do_GET(self) -> None:
+        parts = self._path_parts()
+        if parts in ([], ["capabilities"]):
+            self._json(200, self._capabilities())
+            return
         if not self._require_auth():
             return
-        parts = self._path_parts()
         client = self.address_string()
         if parts == ["sessions"]:
             sessions = self.manager.list_sessions()
@@ -1011,6 +1086,7 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(text, str):
                 self._json(400, {"error": "input must be a string"})
                 return
+            self._log(f"{client} POST /sessions/{parts[1]}/write input:\n{self._indent(text)}")
             try:
                 count = session.write(text)
             except OSError as exc:
@@ -1070,6 +1146,8 @@ class Handler(BaseHTTPRequestHandler):
             if prompt_regex is not None and not isinstance(prompt_regex, str):
                 self._json(400, {"error": "prompt_regex must be a string"})
                 return
+            started_at = _now()
+            self._log(f"{client} POST /sessions/{parts[1]}/run input:\n{self._indent(text)}")
             try:
                 result = session.run_with_markers(
                     cursor=max(cursor, 0),
@@ -1077,16 +1155,27 @@ class Handler(BaseHTTPRequestHandler):
                     timeout=max(timeout, 0.0),
                 )
             except TimeoutError as exc:
+                self._log(
+                    f"{client} POST /sessions/{parts[1]}/run timeout dur={self._duration_ms(started_at)}ms"
+                )
                 self._json(408, {"error": str(exc)})
                 return
             except RuntimeError as exc:
+                self._log(
+                    f"{client} POST /sessions/{parts[1]}/run error={exc!r} dur={self._duration_ms(started_at)}ms"
+                )
                 self._json(409, {"error": str(exc)})
                 return
             except OSError as exc:
+                self._log(
+                    f"{client} POST /sessions/{parts[1]}/run error={exc!r} dur={self._duration_ms(started_at)}ms"
+                )
                 self._json(409, {"error": f"session not writable: {exc}"})
                 return
             self._log(
-                f"{client} POST /sessions/{parts[1]}/run marker={result.marker} rc={result.exit_code} cursor={result.cursor}"
+                f"{client} POST /sessions/{parts[1]}/run marker={result.marker} rc={result.exit_code} "
+                f"dur={self._duration_ms(started_at)}ms cursor={result.cursor} output:\n"
+                f"{self._indent(result.output)}"
             )
             self._json(
                 200,
@@ -1240,6 +1329,7 @@ class Handler(BaseHTTPRequestHandler):
                             text = message.get("input")
                             if not isinstance(text, str):
                                 raise ValueError("input must be a string")
+                            self._log(f"ws /sessions/{session.session_id}/attach input:\n{self._indent(text)}")
                             bytes_written = session.write(text)
                             pending_state = False
                             streamed_output = ""
@@ -1247,6 +1337,9 @@ class Handler(BaseHTTPRequestHandler):
                         elif msg_type == "resize":
                             rows = int(message.get("rows", DEFAULT_ROWS))
                             cols = int(message.get("cols", DEFAULT_COLS))
+                            self._log(
+                                f"ws /sessions/{session.session_id}/attach resize rows={rows} cols={cols}"
+                            )
                             session.resize(max(rows, 1), max(cols, 1))
                             self._ws_send_json("state", reason="resize", session=session.info())
                         elif msg_type == "signal":
@@ -1262,6 +1355,9 @@ class Handler(BaseHTTPRequestHandler):
                                 signum = None
                             if not isinstance(signum, int):
                                 raise ValueError("invalid signal")
+                            self._log(
+                                f"ws /sessions/{session.session_id}/attach signal signum={signum}"
+                            )
                             session.send_signal(signum)
                             self._ws_send_json("state", reason="signal", signum=signum, session=session.info())
                         elif msg_type == "ping":
@@ -1280,6 +1376,10 @@ class Handler(BaseHTTPRequestHandler):
                     streamed_output += result.output
                     if len(streamed_output) > 8192:
                         streamed_output = streamed_output[-8192:]
+                    self._log(
+                        f"ws /sessions/{session.session_id}/attach output cursor={result.cursor}:\n"
+                        f"{self._indent(result.output)}"
+                    )
                     self._ws_send_json(
                         "output",
                         output=result.output,
@@ -1292,10 +1392,16 @@ class Handler(BaseHTTPRequestHandler):
                 prompt_matches_baseline = info.get("prompt_matches_baseline") in (True, None)
                 if pending_state and info["quiescent"] and info["last_output_at"] is not None:
                     reason = "prompt" if prompt_matches_baseline and _ready_prompt_seen(streamed_output, PROMPT_RE) else "quiescent"
+                    self._log(
+                        f"ws /sessions/{session.session_id}/attach state reason={reason} cursor={cursor}"
+                    )
                     self._ws_send_json("state", reason=reason, cursor=cursor, session=info)
                     pending_state = False
                     streamed_output = ""
                 if result.eof:
+                    self._log(
+                        f"ws /sessions/{session.session_id}/attach exit rc={result.exit_code} cursor={result.cursor}"
+                    )
                     self._ws_send_json("exit", cursor=result.cursor, exit_code=result.exit_code)
                     self.connection.sendall(_encode_ws_frame(0x8))
                     return
