@@ -249,6 +249,7 @@ def main() -> int:
             capabilities = json.loads(resp.read().decode())
         _assert(capabilities["service"] == "vpsexec", "capabilities service id mismatch")
         _assert(capabilities["preferred_modes"]["shell_commands"] == "run", "capabilities shell mode mismatch")
+        _assert(capabilities["features"]["backend"] == "tmux", "capabilities backend mismatch")
         _assert(capabilities["features"]["websocket_attach"] is True, "capabilities missing websocket attach")
         print("[ok] capabilities endpoint is self-describing")
 

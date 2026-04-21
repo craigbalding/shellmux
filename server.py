@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tiny authed HTTP PTY service for agent-friendly remote shell access.
+"""Tiny authed HTTP tmux service for agent-friendly remote shell access.
 
 Transport expectation: the client reaches this over a trusted network path
 such as Tailscale. TLS is still enabled so intermediaries can tunnel the
@@ -50,22 +50,17 @@ Run under tmux:
 """
 from __future__ import annotations
 
-import errno
-import fcntl
 import hashlib
 import json
 import os
-import pty
 import re
 import secrets
-import select
 import signal
 import socket
 import ssl
 import struct
 import subprocess
 import sys
-import termios
 import threading
 import time
 import urllib.parse
@@ -74,6 +69,7 @@ from dataclasses import dataclass
 import getpass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import tempfile
+import shlex
 
 
 def _tailscale_ip() -> str:
@@ -129,7 +125,7 @@ DEFAULT_RUN_TIMEOUT = 30.0
 DEFAULT_QUIESCE_MS = 300
 STREAM_POLL_INTERVAL = 0.25
 STREAM_HEARTBEAT_INTERVAL = 10.0
-PROMPT_RE = re.compile(r"(?m)(?:^|\r?\n)[^\r\n]*[#$>] $")
+PROMPT_RE = re.compile(r"(?m)(?:^|\r?\n)[^\r\n]*[#$>](?: |$)")
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 WS_POLL_INTERVAL = 0.1
 WS_MAX_MESSAGE = 1024 * 1024
@@ -166,7 +162,7 @@ def _last_prompt_text(text: str, prompt_re: re.Pattern[str]) -> str | None:
     matches = list(prompt_re.finditer(text))
     if not matches:
         return None
-    return matches[-1].group(0).lstrip("\r\n")
+    return matches[-1].group(0).lstrip("\r\n").rstrip()
 
 
 def _websocket_accept(key: str) -> str:
@@ -285,8 +281,8 @@ class MarkerRunResult:
     marker: str
 
 
-class PtySession:
-    """One isolated PTY-backed shell session."""
+class TmuxSession:
+    """One isolated tmux-backed shell session."""
 
     def __init__(
         self,
@@ -300,8 +296,6 @@ class PtySession:
     ):
         self.session_id = session_id
         self.shell = shell
-        self._rcfile_path: str | None = None
-        self.helper_available = False
         self.cwd = cwd or os.path.expanduser("~")
         self.rows = rows
         self.cols = cols
@@ -313,22 +307,21 @@ class PtySession:
         self.last_output_at: float | None = None
         self._baseline_prompt: str | None = None
         self._closed = False
-        self._exit_code: int | None = None
-        self._buffer = bytearray()
-        self._base_offset = 0
-        self._next_offset = 0
         self._lock = threading.RLock()
-        self._data_ready = threading.Condition(self._lock)
-        self._master_fd, slave_fd = pty.openpty()
-        self.tty_name = os.ttyname(slave_fd)
-        self._set_pty_size(rows, cols)
-        env = {
-            **os.environ,
-            "TERM": os.environ.get("TERM", "xterm-256color"),
-            "COLORTERM": os.environ.get("COLORTERM", "truecolor"),
-        }
-        if extra_env:
-            env.update({str(k): str(v) for k, v in extra_env.items()})
+        self._rcfile_path: str | None = None
+        self.helper_available = False
+        self.username = getpass.getuser()
+        self.hostname = socket.gethostname()
+        self.term = os.environ.get("TERM", "xterm-256color")
+        self.tmux_session_name = f"vpsexec-{session_id[:12]}"
+        transcript = tempfile.NamedTemporaryFile(
+            prefix=f"vpsexec-{session_id[:8]}-",
+            suffix=".log",
+            delete=False,
+        )
+        transcript.close()
+        self.transcript_path = transcript.name
+
         if os.path.basename(shell) == "bash":
             rcfile = tempfile.NamedTemporaryFile(
                 mode="w",
@@ -343,86 +336,137 @@ class PtySession:
             os.chmod(rcfile.name, 0o600)
             self._rcfile_path = rcfile.name
             self.helper_available = True
-        self.username = getpass.getuser()
-        self.hostname = socket.gethostname()
-        self.term = env.get("TERM", "")
+
+        env = {
+            **os.environ,
+            "TERM": os.environ.get("TERM", "xterm-256color"),
+            "COLORTERM": os.environ.get("COLORTERM", "truecolor"),
+        }
+        if extra_env:
+            env.update({str(k): str(v) for k, v in extra_env.items()})
+        self.term = env.get("TERM", self.term)
         self.shell_argv = _shell_argv(shell, rcfile=self._rcfile_path)
-        self._proc = subprocess.Popen(
-            self.shell_argv,
-            stdin=slave_fd,
-            stdout=slave_fd,
-            stderr=slave_fd,
-            cwd=self.cwd,
-            env=env,
-            start_new_session=True,
-            close_fds=True,
+
+        if not os.path.isdir(self.cwd):
+            raise FileNotFoundError(self.cwd)
+
+        command = shlex.join(
+            ["env", *[f"{key}={value}" for key, value in env.items()], *self.shell_argv]
         )
-        os.close(slave_fd)
-        flags = fcntl.fcntl(self._master_fd, fcntl.F_GETFL)
-        fcntl.fcntl(self._master_fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
-        self._reader = threading.Thread(target=self._pump_output, daemon=True)
-        self._reader.start()
+        result = subprocess.run(
+            [
+                "tmux",
+                "new-session",
+                "-d",
+                "-P",
+                "-F",
+                "#{session_name}\t#{pane_id}\t#{pane_pid}\t#{pane_tty}",
+                "-s",
+                self.tmux_session_name,
+                "-x",
+                str(cols),
+                "-y",
+                str(rows),
+                "-c",
+                self.cwd,
+                command,
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        session_name, pane_id, pane_pid, pane_tty = result.stdout.strip().split("\t", 3)
+        self.tmux_session_name = session_name
+        self.pane_id = pane_id
+        self._initial_pane_pid = int(pane_pid)
+        self.tty_name = pane_tty
+
+        self._tmux(
+            "pipe-pane",
+            "-t",
+            self.pane_id,
+            "-o",
+            f"cat >> {shlex.quote(self.transcript_path)}",
+        )
+        initial = ""
+        deadline = _now() + 1.5
+        while _now() < deadline:
+            initial = self._tmux("capture-pane", "-p", "-t", self.pane_id, "-S", "-", "-E", "-").stdout
+            self._baseline_prompt = _last_prompt_text(initial, PROMPT_RE)
+            if self._baseline_prompt is not None:
+                break
+            time.sleep(0.05)
+        if initial:
+            with open(self.transcript_path, "wb") as handle:
+                handle.write(initial.encode())
+            self.last_output_at = _now()
 
     @property
     def pid(self) -> int:
-        return self._proc.pid
+        info = self._pane_info()
+        if info is None:
+            return self._initial_pane_pid
+        return info["pane_pid"]
 
     def _touch(self) -> None:
         self.last_active_at = _now()
 
-    def _set_pty_size(self, rows: int, cols: int) -> None:
-        winsize = struct.pack("HHHH", rows, cols, 0, 0)
-        fcntl.ioctl(self._master_fd, termios.TIOCSWINSZ, winsize)
+    def _tmux(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["tmux", *args],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
 
-    def _append_output(self, data: bytes) -> None:
-        if not data:
-            return
-        self._buffer.extend(data)
-        self._next_offset += len(data)
-        self.last_output_at = _now()
-        excess = len(self._buffer) - self.max_buffer
-        if excess > 0:
-            del self._buffer[:excess]
-            self._base_offset += excess
-
-    def _pump_output(self) -> None:
-        while True:
-            try:
-                ready, _, _ = select.select([self._master_fd], [], [], 0.5)
-            except (OSError, ValueError):
-                ready = []
-            if not ready:
-                if self._proc.poll() is not None:
-                    with self._data_ready:
-                        if self._exit_code is None:
-                            self._exit_code = self._proc.returncode
-                        self._closed = True
-                        self._data_ready.notify_all()
-                    return
+    def _pane_info(self) -> dict[str, object] | None:
+        if self._closed:
+            return None
+        try:
+            result = self._tmux(
+                "list-panes",
+                "-t",
+                self.tmux_session_name,
+                "-F",
+                "#{pane_id}\t#{pane_pid}\t#{pane_tty}\t#{pane_width}\t#{pane_height}\t"
+                "#{pane_current_path}\t#{session_name}\t#{pane_dead}\t#{pane_dead_status}",
+            )
+        except subprocess.CalledProcessError:
+            return None
+        for line in result.stdout.splitlines():
+            pane_id, pane_pid, pane_tty, pane_width, pane_height, pane_cwd, session_name, pane_dead, pane_dead_status = line.split("\t", 8)
+            if pane_id != self.pane_id:
                 continue
-            try:
-                chunk = os.read(self._master_fd, 65536)
-            except OSError as exc:
-                if exc.errno in (errno.EIO, errno.EBADF):
-                    chunk = b""
-                elif exc.errno == errno.EAGAIN:
-                    continue
-                else:
-                    raise
-            with self._data_ready:
-                if not chunk:
-                    if self._exit_code is None:
-                        self._exit_code = self._proc.poll()
-                    self._closed = True
-                    self._data_ready.notify_all()
-                    return
-                self._append_output(chunk)
-                self._data_ready.notify_all()
+            return {
+                "pane_id": pane_id,
+                "pane_pid": int(pane_pid),
+                "pane_tty": pane_tty,
+                "pane_width": int(pane_width),
+                "pane_height": int(pane_height),
+                "pane_cwd": pane_cwd,
+                "session_name": session_name,
+                "pane_dead": pane_dead == "1",
+                "pane_dead_status": int(pane_dead_status or "0"),
+            }
+        return None
+
+    def _transcript_size(self) -> int:
+        try:
+            return os.path.getsize(self.transcript_path)
+        except FileNotFoundError:
+            return 0
+
+    def _read_transcript(self, start: int, max_bytes: int | None = None) -> bytes:
+        with open(self.transcript_path, "rb") as handle:
+            handle.seek(start)
+            return handle.read() if max_bytes is None else handle.read(max_bytes)
 
     def _tail_text(self, limit: int = 4096) -> str:
-        if not self._buffer:
+        size = self._transcript_size()
+        if size <= 0:
             return ""
-        return _decode_bytes(bytes(self._buffer[-limit:]))
+        start = max(0, size - limit)
+        return _decode_bytes(self._read_transcript(start))
 
     def _prompt_detected_locked(self) -> bool:
         return self._current_prompt_locked() is not None
@@ -437,7 +481,7 @@ class PtySession:
         return current_prompt == self._baseline_prompt
 
     def _maybe_capture_baseline_prompt_locked(self) -> None:
-        if self._baseline_prompt is not None or self.last_write_at is not None:
+        if self._baseline_prompt is not None:
             return
         current_prompt = self._current_prompt_locked()
         if current_prompt is not None:
@@ -447,29 +491,56 @@ class PtySession:
         if self._closed:
             return True
         if self.last_output_at is None:
-            return False
+            try:
+                self.last_output_at = os.path.getmtime(self.transcript_path)
+            except FileNotFoundError:
+                return False
         return (_now() - self.last_output_at) * 1000 >= max(quiesce_ms, 0)
 
     def _alive_locked(self) -> bool:
-        return self._proc.poll() is None
+        info = self._pane_info()
+        if info is None:
+            return False
+        return not info["pane_dead"]
 
     def info(self, quiesce_ms: int = DEFAULT_QUIESCE_MS) -> dict[str, object]:
         with self._lock:
             now = _now()
-            pgid = None
+            info = self._pane_info()
+            if info is not None:
+                self.tty_name = str(info["pane_tty"])
+                self.rows = int(info["pane_height"])
+                self.cols = int(info["pane_width"])
+                self.cwd = str(info["pane_cwd"])
+                exit_code = int(info["pane_dead_status"]) if info["pane_dead"] else None
+                pid = int(info["pane_pid"])
+                try:
+                    pgid = os.getpgid(pid)
+                except ProcessLookupError:
+                    pgid = None
+                closed = self._closed or bool(info["pane_dead"])
+                alive = not bool(info["pane_dead"])
+            else:
+                exit_code = None
+                pid = self._initial_pane_pid
+                pgid = None
+                closed = True
+                alive = False
             try:
-                pgid = os.getpgid(self.pid)
-            except ProcessLookupError:
+                self.last_output_at = os.path.getmtime(self.transcript_path)
+            except FileNotFoundError:
                 pass
+            cursor = self._transcript_size()
             self._maybe_capture_baseline_prompt_locked()
             current_prompt = self._current_prompt_locked()
             return {
                 "session_id": self.session_id,
-                "pid": self.pid,
+                "pid": pid,
                 "pgid": pgid,
                 "shell": self.shell,
                 "shell_argv": self.shell_argv,
                 "helper_available": self.helper_available,
+                "backend": "tmux",
                 "cwd": self.cwd,
                 "rows": self.rows,
                 "cols": self.cols,
@@ -484,12 +555,12 @@ class PtySession:
                 "last_output_at": self.last_output_at,
                 "idle_seconds": now - self.last_active_at,
                 "output_idle_seconds": None if self.last_output_at is None else now - self.last_output_at,
-                "closed": self._closed,
-                "alive": self._alive_locked(),
-                "exit_code": self._exit_code,
-                "cursor": self._next_offset,
-                "base_cursor": self._base_offset,
-                "buffer_bytes": len(self._buffer),
+                "closed": closed,
+                "alive": alive,
+                "exit_code": exit_code,
+                "cursor": cursor,
+                "base_cursor": 0,
+                "buffer_bytes": cursor,
                 "prompt_detected": self._prompt_detected_locked(),
                 "prompt_text": current_prompt,
                 "prompt_baseline": self._baseline_prompt,
@@ -500,32 +571,34 @@ class PtySession:
 
     def read(self, cursor: int, timeout: float, max_bytes: int) -> ReadResult:
         deadline = _now() + max(timeout, 0.0)
-        with self._data_ready:
-            while True:
-                effective_cursor = max(cursor, self._base_offset)
-                available = self._next_offset - effective_cursor
-                if available > 0 or self._closed:
-                    break
-                remaining = deadline - _now()
-                if remaining <= 0:
-                    break
-                self._data_ready.wait(timeout=remaining)
-
-            effective_cursor = max(cursor, self._base_offset)
-            start = effective_cursor - self._base_offset
-            available = self._next_offset - effective_cursor
-            size = min(max_bytes, max(available, 0))
-            payload = bytes(self._buffer[start:start + size])
-            result = ReadResult(
-                output=_decode_bytes(payload),
-                cursor=effective_cursor + len(payload),
-                truncated=cursor < self._base_offset,
-                eof=self._closed and (effective_cursor + len(payload) >= self._next_offset),
-                exit_code=self._exit_code,
-            )
-            self.last_read_at = _now()
-            self._touch()
-            return result
+        effective_cursor = max(cursor, 0)
+        while True:
+            size = self._transcript_size()
+            if size > effective_cursor:
+                break
+            if not self._alive_locked() or self._closed:
+                break
+            remaining = deadline - _now()
+            if remaining <= 0:
+                break
+            time.sleep(min(remaining, 0.05))
+        size = self._transcript_size()
+        payload = self._read_transcript(effective_cursor, max_bytes)
+        try:
+            self.last_output_at = os.path.getmtime(self.transcript_path)
+        except FileNotFoundError:
+            pass
+        self.last_read_at = _now()
+        self._touch()
+        cursor_out = effective_cursor + len(payload)
+        alive = self._alive_locked()
+        return ReadResult(
+            output=_decode_bytes(payload),
+            cursor=cursor_out,
+            truncated=False,
+            eof=(not alive or self._closed) and cursor_out >= size,
+            exit_code=None if alive else self.info()["exit_code"],
+        )
 
     def wait(
         self,
@@ -537,13 +610,13 @@ class PtySession:
     ) -> WaitResult:
         deadline = _now() + max(timeout, 0.0)
         prompt_re = re.compile(prompt_regex, re.MULTILINE) if prompt_regex else PROMPT_RE
-        with self._data_ready:
-            while True:
-                effective_cursor = max(cursor, self._base_offset)
-                available = self._next_offset - effective_cursor
-                start = effective_cursor - self._base_offset
-                payload = bytes(self._buffer[start : start + min(max_bytes, max(available, 0))])
-                output = _decode_bytes(payload)
+        effective_cursor = max(cursor, 0)
+        while True:
+            size = self._transcript_size()
+            available = size - effective_cursor
+            payload = self._read_transcript(effective_cursor, max_bytes if available > 0 else 0)
+            output = _decode_bytes(payload)
+            with self._lock:
                 self._maybe_capture_baseline_prompt_locked()
                 current_prompt = _last_prompt_text(self._tail_text(), prompt_re)
                 prompt_detected = current_prompt is not None
@@ -554,39 +627,32 @@ class PtySession:
                     or current_prompt == self._baseline_prompt
                 )
                 quiescent = self._quiescent_locked(quiesce_ms)
-                if available > 0 and quiescent:
-                    reason = "prompt" if prompt_matches_baseline and _ready_prompt_seen(output, prompt_re) else "quiescent"
-                    break
-                if self._closed:
-                    reason = "eof"
-                    break
-                remaining = deadline - _now()
-                if remaining <= 0:
-                    reason = "timeout"
-                    break
-                self._data_ready.wait(timeout=min(remaining, max(quiesce_ms / 1000.0, 0.05)))
-
-            effective_cursor = max(cursor, self._base_offset)
-            start = effective_cursor - self._base_offset
-            available = self._next_offset - effective_cursor
-            size = min(max_bytes, max(available, 0))
-            payload = bytes(self._buffer[start:start + size])
-            output = _decode_bytes(payload)
-            self._maybe_capture_baseline_prompt_locked()
-            prompt_detected = _last_prompt_text(self._tail_text(), prompt_re) is not None
-            quiescent = self._quiescent_locked(quiesce_ms)
-            self.last_read_at = _now()
-            self._touch()
-            return WaitResult(
-                output=output,
-                cursor=effective_cursor + len(payload),
-                truncated=cursor < self._base_offset,
-                eof=self._closed and (effective_cursor + len(payload) >= self._next_offset),
-                exit_code=self._exit_code,
-                reason=reason,
-                prompt_detected=prompt_detected,
-                quiescent=quiescent,
-            )
+            if available > 0 and quiescent:
+                reason = "prompt" if prompt_matches_baseline and _ready_prompt_seen(output, prompt_re) else "quiescent"
+                break
+            if not self._alive_locked() or self._closed:
+                reason = "eof"
+                break
+            remaining = deadline - _now()
+            if remaining <= 0:
+                reason = "timeout"
+                break
+            time.sleep(min(remaining, 0.05))
+        payload = self._read_transcript(effective_cursor, max_bytes)
+        output = _decode_bytes(payload)
+        cursor_out = effective_cursor + len(payload)
+        self.last_read_at = _now()
+        self._touch()
+        return WaitResult(
+            output=output,
+            cursor=cursor_out,
+            truncated=False,
+            eof=(not self._alive_locked() or self._closed) and cursor_out >= self._transcript_size(),
+            exit_code=None if self._alive_locked() else self.info()["exit_code"],
+            reason=reason,
+            prompt_detected=_last_prompt_text(self._tail_text(), prompt_re) is not None,
+            quiescent=self._quiescent_locked(quiesce_ms),
+        )
 
     def run_with_markers(self, cursor: int, command: str, timeout: float) -> MarkerRunResult:
         if not self.helper_available:
@@ -598,71 +664,74 @@ class PtySession:
         invocation = f"__vpsexec_run '{payload}' '{marker}'\n"
         self.write(invocation)
         deadline = _now() + max(timeout, 0.0)
-        with self._data_ready:
-            while True:
-                effective_cursor = max(cursor, self._base_offset)
-                start = effective_cursor - self._base_offset
-                payload_bytes = bytes(self._buffer[start:])
-                output = _decode_bytes(payload_bytes)
-                end_index = output.find(end_prefix)
-                if end_index != -1:
-                    begin_index = output.find(begin_marker)
-                    if begin_index == -1:
-                        raise RuntimeError("marker run output truncated before begin marker")
-                    exit_line = output[end_index:].splitlines()[0]
-                    try:
-                        exit_code = int(exit_line[len(end_prefix):].strip())
-                    except ValueError as exc:
-                        raise RuntimeError(f"invalid marker exit line: {exit_line!r}") from exc
-                    body_start = begin_index + len(begin_marker)
-                    body = output[body_start:end_index]
-                    if body.startswith("\r\n"):
-                        body = body[2:]
-                    elif body.startswith("\n"):
-                        body = body[1:]
-                    if body.endswith("\r\n"):
-                        body = body[:-2]
-                    elif body.endswith("\n"):
-                        body = body[:-1]
-                    cursor_out = effective_cursor + len(payload_bytes)
-                    self.last_read_at = _now()
-                    self._touch()
-                    return MarkerRunResult(
-                        output=body,
-                        cursor=cursor_out,
-                        truncated=cursor < self._base_offset,
-                        eof=self._closed and cursor_out >= self._next_offset,
-                        exit_code=exit_code,
-                        marker=marker,
-                    )
-                if self._closed:
-                    raise RuntimeError("session closed before marker completion")
-                remaining = deadline - _now()
-                if remaining <= 0:
-                    raise TimeoutError("timed out waiting for marker completion")
-                self._data_ready.wait(timeout=min(remaining, 0.1))
+        effective_cursor = max(cursor, 0)
+        while True:
+            size = self._transcript_size()
+            output = _decode_bytes(self._read_transcript(effective_cursor))
+            end_index = output.find(end_prefix)
+            if end_index != -1:
+                begin_index = output.find(begin_marker)
+                if begin_index == -1:
+                    raise RuntimeError("marker run output truncated before begin marker")
+                exit_line = output[end_index:].splitlines()[0]
+                try:
+                    exit_code = int(exit_line[len(end_prefix):].strip())
+                except ValueError as exc:
+                    raise RuntimeError(f"invalid marker exit line: {exit_line!r}") from exc
+                body_start = begin_index + len(begin_marker)
+                body = output[body_start:end_index]
+                if body.startswith("\r\n"):
+                    body = body[2:]
+                elif body.startswith("\n"):
+                    body = body[1:]
+                if body.endswith("\r\n"):
+                    body = body[:-2]
+                elif body.endswith("\n"):
+                    body = body[:-1]
+                cursor_out = effective_cursor + len(output.encode())
+                self.last_read_at = _now()
+                self._touch()
+                return MarkerRunResult(
+                    output=body,
+                    cursor=cursor_out,
+                    truncated=False,
+                    eof=(not self._alive_locked() or self._closed) and cursor_out >= size,
+                    exit_code=exit_code,
+                    marker=marker,
+                )
+            if not self._alive_locked() or self._closed:
+                raise RuntimeError("session closed before marker completion")
+            remaining = deadline - _now()
+            if remaining <= 0:
+                raise TimeoutError("timed out waiting for marker completion")
+            time.sleep(min(remaining, 0.05))
 
     def write(self, text: str) -> int:
-        data = text.encode()
-        total = 0
         with self._lock:
-            while total < len(data):
-                written = os.write(self._master_fd, data[total:])
-                total += written
+            info = self._pane_info()
+            if info is None:
+                raise OSError("session is not attached to a live tmux pane")
+            try:
+                buffer_name = f"vpsexec-{self.session_id[:8]}-{secrets.token_hex(4)}"
+                self._tmux("set-buffer", "-b", buffer_name, "--", text)
+                self._tmux("paste-buffer", "-d", "-b", buffer_name, "-t", str(info["pane_id"]))
+            except subprocess.CalledProcessError as exc:
+                raise OSError(exc.stderr.strip() or "tmux paste failed") from exc
             self.last_write_at = _now()
             self._touch()
-            return total
+            return len(text.encode())
 
     def resize(self, rows: int, cols: int) -> None:
         with self._lock:
+            self._tmux("resize-window", "-t", self.tmux_session_name, "-x", str(cols), "-y", str(rows))
             self.rows = rows
             self.cols = cols
-            self._set_pty_size(rows, cols)
             self._touch()
 
     def send_signal(self, signum: int) -> None:
         with self._lock:
-            os.killpg(os.getpgid(self.pid), signum)
+            pid = self.pid
+            os.killpg(os.getpgid(pid), signum)
             self._touch()
 
     def idle_for(self) -> float:
@@ -670,42 +739,20 @@ class PtySession:
 
     def close(self, force: bool = False) -> None:
         with self._lock:
-            if self._closed and self._proc.poll() is not None:
-                try:
-                    os.close(self._master_fd)
-                except OSError:
-                    pass
-                return
-            try:
-                pgid = os.getpgid(self.pid)
-            except ProcessLookupError:
-                pgid = None
-            if pgid is not None:
-                try:
-                    os.killpg(pgid, signal.SIGKILL if force else signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-            try:
-                self._proc.wait(timeout=1 if force else 3)
-            except subprocess.TimeoutExpired:
-                if not force and pgid is not None:
-                    try:
-                        os.killpg(pgid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    self._proc.wait(timeout=1)
-            self._exit_code = self._proc.poll()
             self._closed = True
             try:
-                os.close(self._master_fd)
-            except OSError:
+                self._tmux("kill-session", "-t", self.tmux_session_name)
+            except subprocess.CalledProcessError:
                 pass
             if self._rcfile_path is not None:
                 try:
                     os.unlink(self._rcfile_path)
                 except FileNotFoundError:
                     pass
-            self._data_ready.notify_all()
+            try:
+                os.unlink(self.transcript_path)
+            except FileNotFoundError:
+                pass
 
 
 class SessionManager:
@@ -713,7 +760,7 @@ class SessionManager:
         self.idle_timeout = idle_timeout
         self.max_buffer = max_buffer
         self.sweep_interval = SESSION_SWEEP_INTERVAL
-        self._sessions: dict[str, PtySession] = {}
+        self._sessions: dict[str, TmuxSession] = {}
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._janitor = threading.Thread(target=self._sweep_loop, daemon=True)
@@ -726,9 +773,9 @@ class SessionManager:
         rows: int,
         cols: int,
         shell: str,
-    ) -> PtySession:
+    ) -> TmuxSession:
         session_id = secrets.token_urlsafe(18)
-        session = PtySession(
+        session = TmuxSession(
             session_id=session_id,
             shell=shell,
             cwd=cwd,
@@ -746,7 +793,7 @@ class SessionManager:
             sessions = list(self._sessions.values())
         return [session.info() for session in sessions]
 
-    def get(self, session_id: str) -> PtySession:
+    def get(self, session_id: str) -> TmuxSession:
         with self._lock:
             session = self._sessions.get(session_id)
         if session is None:
@@ -861,7 +908,8 @@ class Handler(BaseHTTPRequestHandler):
                 "replay_or_polling": "read",
             },
             "features": {
-                "pty_sessions": True,
+                "backend": "tmux",
+                "tmux_sessions": True,
                 "marker_run": True,
                 "websocket_attach": True,
                 "sse_stream": True,
@@ -937,7 +985,7 @@ class Handler(BaseHTTPRequestHandler):
         self._json(401, {"error": "unauthorized"})
         return False
 
-    def _resolve_session(self, session_id: str) -> PtySession | None:
+    def _resolve_session(self, session_id: str) -> TmuxSession | None:
         try:
             return self.manager.get(session_id)
         except SessionNotFound:
@@ -1062,8 +1110,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(400, {"error": f"invalid cwd or shell: {exc}"})
                 return
             except OSError as exc:
-                self._log(f"{client} 503 /sessions pty-unavailable errno={exc.errno} error={exc}")
-                self._json(503, {"error": f"pty unavailable: {exc}"})
+                self._log(f"{client} 503 /sessions tmux-unavailable errno={exc.errno} error={exc}")
+                self._json(503, {"error": f"tmux unavailable: {exc}"})
                 return
             info = session.info()
             self._log(
@@ -1256,7 +1304,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(b"\n")
         self.wfile.flush()
 
-    def _attach_websocket(self, session: PtySession, cursor: int, key: str) -> None:
+    def _attach_websocket(self, session: TmuxSession, cursor: int, key: str) -> None:
         recv_buffer = bytearray()
         pending_state = False
         streamed_output = ""
@@ -1390,8 +1438,9 @@ class Handler(BaseHTTPRequestHandler):
                     )
                 info = session.info(quiesce_ms=DEFAULT_QUIESCE_MS)
                 prompt_matches_baseline = info.get("prompt_matches_baseline") in (True, None)
+                prompt_ready = bool(info.get("prompt_text")) and prompt_matches_baseline
                 if pending_state and info["quiescent"] and info["last_output_at"] is not None:
-                    reason = "prompt" if prompt_matches_baseline and _ready_prompt_seen(streamed_output, PROMPT_RE) else "quiescent"
+                    reason = "prompt" if prompt_ready or (prompt_matches_baseline and _ready_prompt_seen(streamed_output, PROMPT_RE)) else "quiescent"
                     self._log(
                         f"ws /sessions/{session.session_id}/attach state reason={reason} cursor={cursor}"
                     )
@@ -1410,7 +1459,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _stream_session(
         self,
-        session: PtySession,
+        session: TmuxSession,
         cursor: int,
         timeout: float,
         quiesce_ms: int,
@@ -1457,8 +1506,9 @@ class Handler(BaseHTTPRequestHandler):
                     last_sent_at = _now()
                 info = session.info(quiesce_ms=quiesce_ms)
                 prompt_matches_baseline = info.get("prompt_matches_baseline") in (True, None)
+                prompt_ready = bool(info.get("prompt_text")) and prompt_matches_baseline
                 if saw_output and info["quiescent"] and info["last_output_at"] is not None:
-                    reason = "prompt" if prompt_matches_baseline and _ready_prompt_seen(streamed_output, PROMPT_RE) else "quiescent"
+                    reason = "prompt" if prompt_ready or (prompt_matches_baseline and _ready_prompt_seen(streamed_output, PROMPT_RE)) else "quiescent"
                     self._sse_event("state", {"reason": reason, "cursor": cursor, "session": info})
                     return
                 if result.eof:

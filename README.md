@@ -1,6 +1,6 @@
 # vpsexec
 
-`vpsexec` is a small HTTPS service that exposes isolated PTY-backed shell
+`vpsexec` is a small HTTPS service that exposes isolated tmux-backed shell
 sessions over an authenticated JSON API.
 
 It is intended for agent/operator use on a trusted network path such as
@@ -43,15 +43,20 @@ Endpoints:
 - `GET /sessions/{id}/stream`
 - `DELETE /sessions/{id}`
 
-Session reads return terminal stream output, not RPC-only command output. That
-means shell prompts, echoed input, ANSI redraws, and signal effects can all
-appear in `/read` output.
+Sessions are backed by one tmux session and pane each. Reads return terminal
+stream output, not RPC-only command output. That means shell prompts, echoed
+input, ANSI redraws, and signal effects can all appear in `/read` output.
 
 Session metadata now includes extra runtime state that is useful to agents,
 including `pgid`, `tty_name`, `hostname`, `username`, `shell_argv`,
 `helper_available`,
 `last_read_at`, `last_write_at`, `last_output_at`, `buffer_bytes`,
 `prompt_detected`, `quiescent`, and a short `recent_output_preview`.
+
+The server is also self-describing. `GET /` or `GET /capabilities` returns the
+auth scheme, preferred interaction modes, feature flags, endpoint map, and the
+WebSocket attach message contract so an agent can discover how to talk to the
+service without a README.
 
 ## Example
 
