@@ -1,15 +1,15 @@
-# vpsexec handoff
+# shellmux handoff
 
 Current repo state:
-- Git repo initialized in `/workspace/vpsexec`.
+- Git repo initialized locally.
 - Baseline commit exists: `ccbfe7a` (`Initial single-shell HTTP exec service`).
 - Working tree has uncommitted changes:
-  - `server.py` rewritten from single shared bash RPC to per-session tmux-backed sessions.
+  - `shellmux.py` rewritten from single shared bash RPC to per-session tmux-backed sessions.
   - `.gitignore` added for `__pycache__/`.
 
 What changed:
 - Replaced the old global `/exec` + `/reset` model with isolated tmux-backed sessions.
-- New API shape in `server.py`:
+- New API shape in `shellmux.py`:
   - `POST /sessions`
   - `GET /sessions`
   - `GET /sessions/{id}`
@@ -35,7 +35,7 @@ What changed:
   - machine-readable API error codes
 
 What was verified:
-- `python3 -m py_compile server.py` succeeded.
+- `python3 -m py_compile shellmux.py` succeeded.
 - HTTP listener startup on `127.0.0.1` succeeded in this environment.
 - HTTPS API reachability was verified against the running server.
 - `POST /sessions` now returns a structured `503` JSON error when tmux session setup fails, instead of dropping the connection.
@@ -53,7 +53,7 @@ What was verified:
   - delete session
   - confirm the session is removed from `GET /sessions`
 - The full smoke test passes against the tmux backend:
-  - `python3 smoke_test.py --base-url https://127.0.0.1:18022 --cwd /workspace/vpsexec`
+  - `python3 smoke_test.py --base-url https://127.0.0.1:18022 --cwd "$PWD"`
 - `README.md` now documents:
   - local startup
   - token handling

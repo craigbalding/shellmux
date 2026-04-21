@@ -1,4 +1,4 @@
-# vpsexec
+# shellmux
 
 `vpsexec` is a small HTTPS service that exposes isolated tmux-backed shell
 sessions over an authenticated JSON API.
@@ -12,7 +12,7 @@ below use `curl -k`.
 Start the server locally:
 
 ```bash
-VPS_EXEC_HOST=127.0.0.1 VPS_EXEC_PORT=18022 python3 server.py
+VPS_EXEC_HOST=127.0.0.1 VPS_EXEC_PORT=18022 python3 shellmux.py
 ```
 
 The server prints the token location on startup. By default it lives at:
@@ -70,7 +70,7 @@ SESSION_ID=$(
   curl -sk \
     -H "Authorization: Bearer $TOKEN" \
     -H "Content-Type: application/json" \
-    -d '{"cwd":"/workspace/vpsexec","rows":30,"cols":100}' \
+    -d "{\"cwd\":\"$PWD\",\"rows\":30,\"cols\":100}" \
     "$BASE_URL/sessions" | python3 -c 'import json,sys; print(json.load(sys.stdin)["session_id"])'
 )
 ```
@@ -205,7 +205,7 @@ curl -sk \
 With the server already running, execute:
 
 ```bash
-python3 smoke_test.py --base-url https://127.0.0.1:18022 --cwd /workspace/vpsexec
+python3 smoke_test.py --base-url https://127.0.0.1:18022 --cwd "$PWD"
 ```
 
 The script uses the bearer token from `~/.vps-exec/token`, disables TLS

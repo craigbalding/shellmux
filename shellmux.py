@@ -46,7 +46,7 @@ Auth: Bearer token in Authorization header.
 Token + cert/key live in ~/.vps-exec/ (0600), auto-generated on first run.
 
 Run under tmux:
-  tmux new-session -d -s vps-exec 'python3 ~/vps-exec/server.py 2>&1 | tee -a ~/.vps-exec/server.log'
+  tmux new-session -d -s vps-exec 'python3 ~/vps-exec/shellmux.py 2>&1 | tee -a ~/.vps-exec/server.log'
 """
 from __future__ import annotations
 
